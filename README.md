@@ -181,4 +181,4 @@ cmake --build build
 
 ## 📄 License
 
-MIT License — do whatever you want, just don't blame us if you `DELETE` a key and it rises from the tombstone. (Actually, do blame us. That's a bug. Open an issue.)
+MIT License — do whatever you want, just don't blame us if you `DELETE` a key and it rises from the tombstone. (Actually, do blame us. That's not a zombie, that's a bug. Open an issue.)
