@@ -13,13 +13,13 @@ Um programa que **guarda, recupera, remove e consulta pares `(chave, valor)` em 
 - chave: `uint64` · valor: tamanho variável
 - `PUT` numa chave existente **substitui** o valor
 - os dados sobrevivem a encerramento, reinício e **crash**
-- os datasets podem ser **maiores que a RAM** disponível
+- os datasets podem ser **maiores que a RAM** disponível (na Etapa 1 os valores ficam só no disco, mas o índice ainda fica todo na RAM: cerca de 70 bytes por chave)
 - ❌ proibido usar SQLite, RocksDB, LevelDB ou similares como armazenamento
 - ✅ bibliotecas de propósito geral são permitidas (ex.: JSON)
 
 | Entrega | Tema | Peso | Data | Status |
 |---|---|---|---|---|
-| 1 | Persistent Storage Engine | 25% | a definir | 🚧 em andamento |
+| 1 | Persistent Storage Engine | 25% | 20 ou 22/10 | ✅ implementada |
 | 2 | Indexed Storage Engine | 30% | a definir | ⏳ não iniciada |
 | 3 | Adaptive Storage Engine | 45% | a definir | ⏳ não iniciada |
 
@@ -74,49 +74,49 @@ Protocolo em **JSON Lines** (um objeto por linha, UTF-8). Cada resposta repete o
 ### Etapa 0 — Setup
 
 - [ ] Criar repositório e adicionar os 3 membros
-- [ ] Estrutura de pastas (`src/`, `include/`, `tests/`, `tools/`, `docs/`, `bench/`)
-- [ ] `CMakeLists.txt` compilando com `-O2 -Wall -Wextra`
-- [ ] Incluir lib de JSON (`nlohmann/json`, header único)
-- [ ] `.gitignore` (build/, dados de teste, resultados)
+- [x] Estrutura de pastas (`src/`, `include/`, `tests/`, `tools/`, `docs/`, `bench/`)
+- [x] `CMakeLists.txt` compilando com `-O2 -Wall -Wextra`
+- [x] Incluir lib de JSON (`nlohmann/json`, header único)
+- [x] `.gitignore` (build/, dados de teste, resultados)
 - [ ] Definir padrão de código e divisão de tarefas no grupo
 - [ ] Acompanhar publicações da disciplina (ED2Bench, JSON Schema, Docker, limites de recursos, datas)
 
 ### Etapa 1 — Persistent Storage Engine (25%)
 
 **Formato em disco**
-- [ ] Definir layout do registro: `[CRC32 | tipo (PUT/DEL) | chave u64 | tam. valor u32 | valor]`
-- [ ] Cabeçalho do arquivo (magic number + versão) criado no `init`
-- [ ] Implementar CRC32
+- [x] Definir layout do registro: `[CRC cabeçalho | tipo (PUT/DEL) | chave u64 | tam. valor u32 | CRC valor | valor]`
+- [x] Cabeçalho do arquivo (magic number + versão) criado no `init`
+- [x] Implementar CRC32
 
 **Operações**
-- [ ] `PUT(key, value)` — append no log + atualiza índice
-- [ ] `GET(key)` — busca no índice → lê valor do disco
-- [ ] `DELETE(key)` — grava *tombstone* + remove do índice
-- [ ] Valores de tamanho variável (incluindo valores grandes)
-- [ ] `not_found` para chave inexistente/removida
+- [x] `PUT(key, value)` — append no log + atualiza índice
+- [x] `GET(key)` — busca no índice → lê valor do disco
+- [x] `DELETE(key)` — grava *tombstone* + remove do índice
+- [x] Valores de tamanho variável (incluindo valores grandes)
+- [x] `not_found` para chave inexistente/removida
 
 **Persistência e recuperação**
-- [ ] Ao abrir: reler o log e reconstruir o índice hash
-- [ ] Política de `fsync` definida e documentada (quando garantimos durabilidade)
-- [ ] Recuperação: detectar registro final incompleto/corrompido (CRC) e truncar
-- [ ] Comando `verify`: percorrer o log validando CRC e estrutura, reportar problemas
+- [x] Ao abrir: reler o log e reconstruir o índice hash
+- [x] Política de `fsync` definida e documentada (quando garantimos durabilidade)
+- [x] Recuperação: registro final incompleto (crash) é truncado; registro completo com CRC errado é corrupção (`run` recusa, `verify --repair` corta)
+- [x] Comando `verify`: percorrer o log validando CRC e estrutura, reportar problemas
 
 **CLI**
-- [ ] `init`, `run`, `verify`, `describe`
-- [ ] Parser JSONL de entrada + escrita JSONL de saída
-- [ ] Tratamento de erros (linha malformada, op desconhecida)
+- [x] `init`, `run`, `verify`, `describe`
+- [x] Parser JSONL de entrada + escrita JSONL de saída
+- [x] Tratamento de erros (linha malformada, op desconhecida)
 
 **Testes**
-- [ ] Gerador de workloads (seed, nº de ops, distribuição uniforme / sequencial / Zipf)
-- [ ] Oracle simples (ex.: `std::map` em memória) para comparar respostas
-- [ ] Teste de persistência: rodar → encerrar → reabrir → conferir
-- [ ] Teste de crash: matar o processo (`kill -9`) no meio / corromper fim do arquivo → reabrir → conferir
-- [ ] Teste com valores grandes e muitas sobrescritas
+- [x] Gerador de workloads (seed, nº de ops, distribuição uniforme / sequencial / Zipf)
+- [x] Oracle independente (`tools/oracle.py`, dicionário em Python) para comparar respostas
+- [x] Teste de persistência: rodar → encerrar → reabrir → conferir
+- [x] Teste de crash: matar o processo (`kill -9`) no meio / corromper fim do arquivo → reabrir → conferir
+- [x] Teste com valores grandes e muitas sobrescritas
 
 **Documentação e experimentos**
-- [ ] `docs/etapa1.md`: arquitetura, formato do registro, justificativa das escolhas, limitações
-- [ ] Medições: throughput de PUT/GET, tamanho em disco, uso de memória
-- [ ] Discutir limitação conhecida: índice inteiro em RAM e log crescendo sem compactação
+- [x] `docs/etapa1.tex`: arquitetura, formato do registro, justificativa das escolhas, limitações
+- [x] Medições: throughput de PUT/GET, tamanho em disco, uso de memória
+- [x] Discutir limitação conhecida: índice inteiro em RAM e log crescendo sem compactação
 
 ### Etapa 2 — Indexed Storage Engine (30%)
 
@@ -152,26 +152,63 @@ Protocolo em **JSON Lines** (um objeto por linha, UTF-8). Cada resposta repete o
 
 ---
 
-## 📁 Estrutura do repositório (planejada)
+## 📁 Estrutura do repositório
 
 ```
 ed2-storage-engine/
 ├── CMakeLists.txt
 ├── include/        # headers
 ├── src/            # engine + CLI
+├── third_party/    # nlohmann/json (header único)
 ├── tests/          # testes de correção, persistência e crash
 ├── tools/          # gerador de workload, oracle
 ├── bench/          # scripts de benchmark e resultados
 └── docs/           # documentação de cada etapa
 ```
 
-## 🔧 Build
+## 🔧 Build e uso
+
+Pré-requisitos: Linux, `cmake` ≥ 3.10 e `g++` com C++17 (GCC 9 ou mais novo), `python3` para os testes, `matplotlib` para os gráficos dos experimentos, `latexmk`/`pdflatex` para o relatório e, opcionalmente, Docker.
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/engine describe
+
+./build/engine init   --data-dir data
+./build/engine run    --data-dir data --input tests/data/basic.jsonl --output saida.jsonl
+./build/engine verify --data-dir data
 ```
+
+Opções:
+
+- `run --sync MODO`: quando chamar `fdatasync` (proteção contra queda de energia). `everysec` (padrão, no máximo a cada 1 s), `always` (toda escrita), `end` (só no fim do run) ou um número N (a cada N escritas). Contra `kill -9` os dados já estão seguros em todos os modos.
+- `verify --repair`: corta o log no último registro válido (só para corrupção real; o final cortado por crash é recuperado sozinho pelo `run`).
+- `init --force`: apaga e recria o store.
+
+Códigos de saída: `0` ok · `1` `verify` encontrou corrupção · `2` uso incorreto · `3` erro de execução.
+
+Docker (imagem Linux amd64 com o executável em `/engine`, como sugerido no enunciado):
+
+```bash
+docker build --platform linux/amd64 -t ed2-engine .
+docker run --rm -v "$PWD/data:/data" -v "$PWD/io:/io" ed2-engine \
+    /engine run --data-dir /data --input /io/workload.jsonl --output /io/results.jsonl
+```
+
+Também funciona sem o `/engine` (`... ed2-engine run --data-dir ...`) e com `docker exec`.
+
+## 🧪 Testes e experimentos
+
+```bash
+./tests/run_tests.sh                 # correção, persistência, crash (kill -9), corrupção
+python3 tests/recovery_sweep.py      # corte do log em cada byte e 1 bit trocado em cada byte
+python3 bench/run_bench.py           # experimentos -> bench/results/*.csv e docs/figures/*.pdf
+python3 bench/run_bench.py --plots-only  # só refaz os gráficos a partir dos CSVs (precisa de matplotlib)
+cd docs && latexmk -pdf etapa1.tex   # relatório da Etapa 1
+```
+
+Ferramentas: `tools/gen_workload.py` (gerador com seed e distribuições uniforme, sequencial, reversa, Zipf, hotspot, clustered), `tools/oracle.py` (oracle independente em Python), `tools/compare.py` (compara respostas) e `tools/crash_check.py` (confere o estado após um crash).
 
 ## 👥 Grupo
 
