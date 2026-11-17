@@ -1,1 +1,4 @@
+# Scripts de shell sempre com fim de linha do Linux (LF), mesmo se o repositório for clonado no Windows.
+# > Com fim de linha do Windows (CRLF), a primeira linha vira "#!/usr/bin/env bash\r" e o
+# > ./run.sh não executa ("bad interpreter").
 *.sh text eol=lf

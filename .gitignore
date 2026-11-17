@@ -1,14 +1,16 @@
+# Arquivos gerados (não vão para o git nem para o zip)
+# > O executável e os dados podem ser recriados a qualquer momento a partir do código.
 build/
-*.jsonl
-!tests/data/*.jsonl
-data/
-# LaTeX
-docs/*.aux
-docs/*.log
-docs/*.out
-docs/*.toc
-docs/*.fls
-docs/*.fdb_latexmk
-docs/*.synctex.gz
+dados/
+data-publica/
+*-results.jsonl
 __pycache__/
-bench/results-quick/
+
+# Arquivos auxiliares do LaTeX
+relatorio/*.aux
+relatorio/*.log
+relatorio/*.out
+relatorio/*.toc
+relatorio/*.fls
+relatorio/*.fdb_latexmk
+relatorio/*.synctex.gz
