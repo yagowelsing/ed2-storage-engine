@@ -1,0 +1,800 @@
+% Relatório da Etapa 1 — Persistent Storage Engine
+% Compilar:  cd relatorio && latexmk -pdf etapa1.tex   (ou pdflatex etapa1.tex duas vezes)
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[brazil]{babel}
+\usepackage{lmodern}
+\usepackage{microtype}
+\DisableLigatures[-]{encoding = T1, family = tt*} % "--sync" não vira travessão
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,decorations.pathreplacing}
+\usepackage[hidelinks]{hyperref}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  columns=fullflexible,
+  keepspaces=true,
+  breaklines=true,
+  frame=single,
+  framesep=4pt,
+  rulecolor=\color{black!25},
+  backgroundcolor=\color{black!3},
+  literate={á}{{\'a}}1 {é}{{\'e}}1 {í}{{\'i}}1 {ó}{{\'o}}1 {ú}{{\'u}}1
+           {ã}{{\~a}}1 {õ}{{\~o}}1 {ç}{{\c{c}}}1 {â}{{\^a}}1 {ê}{{\^e}}1
+}
+\setlist{itemsep=2pt,topsep=4pt}
+\graphicspath{{figuras/}}
+
+\newcommand{\cmd}[1]{\texttt{#1}}
+
+\title{\textbf{Adaptive Storage Engine Challenge}\\[2pt]
+  \large Etapa 1 --- Persistent Storage Engine}
+\author{Beatriz Fernandes Gama de Lima \and Samara Sena Cocivera de Léo \and Yago Welsing Rodrigues Pereira\\[4pt]
+  \small Estrutura de Dados II --- UFRRJ --- 2026/2}
+\date{Outubro de 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Este relatório descreve a primeira versão do nosso \emph{storage engine} chave-valor
+persistente. A arquitetura é um \textbf{log append-only} em disco, em que cada registro
+tem CRC32 próprio, combinado com um \textbf{índice hash em memória} que guarda, para cada
+chave, a posição do seu valor no arquivo (estilo Bitcask). O engine implementa
+\cmd{PUT}, \cmd{GET} e \cmd{DELETE}, mantém os dados entre execuções, detecta corrupção
+e se recupera de interrupções abruptas descartando apenas o último registro incompleto.
+Também respondemos \cmd{SCAN} de forma simples e correta, embora ele seja exigido
+só na Etapa 2. A correção foi verificada contra um oráculo independente em workloads
+aleatórios, em 12 crashes reais (\cmd{kill -9}) e em uma varredura exaustiva que corta o
+log em todos os bytes possíveis e altera cada byte do arquivo. As medições mostram
+de 280 a 380 mil operações por segundo com valores de 100 bytes e expõem as limitações que
+motivam a Etapa 2: o índice ocupa cerca de 70 bytes de RAM por chave, o log cresce sem
+compactação (40 vezes o tamanho dos dados vivos num dos testes) e o custo do \cmd{SCAN}
+depende da largura do intervalo, não do número de resultados.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%======================================================================
+\section{Objetivo e escopo}
+
+O trabalho pede um programa que guarde, recupere, remova e consulte pares
+$(\mathit{chave}, \mathit{valor})$ em disco, com chave \cmd{uint64} e valor de tamanho
+variável. Um \cmd{PUT} numa chave existente substitui o valor. Os dados devem sobreviver
+a encerramento, reinício e crash. Não é permitido delegar o armazenamento a um SGBD
+pronto (SQLite, RocksDB, LevelDB etc.); usamos apenas uma biblioteca de propósito geral
+para ler JSON (\emph{nlohmann/json}).
+
+A Etapa 1 exige: \cmd{PUT}, \cmd{GET}, \cmd{DELETE}, persistência após reinicialização,
+valores de tamanho variável, verificação básica de integridade e recuperação básica após
+interrupção abrupta. Não há estrutura obrigatória; a escolha deve ser justificada
+(Seção~\ref{sec:arquitetura}).
+
+%======================================================================
+\section{Arquitetura}\label{sec:arquitetura}
+
+\subsection{Visão geral}
+
+O engine tem duas partes (Figura~\ref{fig:arquitetura}):
+
+\begin{itemize}
+  \item \textbf{Log em disco} (\cmd{store.log}): um único arquivo onde cada operação de
+        escrita é \emph{acrescentada no fim}. Nada é sobrescrito. Um \cmd{PUT} grava a
+        chave e o valor; um \cmd{DELETE} grava uma ``lápide'' (\emph{tombstone}).
+  \item \textbf{Índice em RAM}: uma tabela hash (\cmd{std::unordered\_map}) que leva cada
+        chave viva até a posição (\emph{offset}) e o tamanho do seu valor mais recente no
+        log. É o \emph{arquivo de acesso direto} da Aula~6: com o endereço em mãos, um
+        \cmd{GET} faz um único \cmd{seek} e lê só o valor.
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  rec/.style={draw, minimum height=0.8cm, inner sep=2pt, fill=blue!6},
+  del/.style={draw, minimum height=0.8cm, inner sep=2pt, fill=red!8},
+  hdr/.style={draw, minimum height=0.8cm, inner sep=2pt, fill=black!8},
+  arr/.style={-{Stealth[length=2.2mm]}, thick}
+]
+  \node[hdr, minimum width=1.1cm] (h) {cab.};
+  \node[rec, right=0pt of h, minimum width=2.2cm] (r1) {PUT 91 ``abc''};
+  \node[rec, right=0pt of r1, minimum width=2.2cm] (r2) {PUT 7 ``xyz''};
+  \node[rec, right=0pt of r2, minimum width=2.6cm] (r3) {PUT 91 ``novo''};
+  \node[del, right=0pt of r3, minimum width=1.6cm] (r4) {DEL 7};
+  \node[right=2pt of r4] (fim) {$\leftarrow$ escritas vão sempre para o fim};
+  \node[above=2pt of r2.north west, anchor=south west] {\textbf{store.log (disco)}};
+
+  \node[draw, below=1.6cm of r1.south west, anchor=north west, align=left, fill=green!6,
+        minimum width=4.2cm, inner sep=5pt] (idx)
+       {\textbf{índice hash (RAM)}\\[2pt]\cmd{91} $\rightarrow$ (offset, tamanho)};
+  \draw[arr] (idx.east) -- ++(1.2,0) |- ($(r3.south)+(0,-0.05)$);
+  \node[below=0.15cm of r1, text=black!50] {valor antigo (morto)};
+  \node[below=0.15cm of r2, text=black!50] {apagado};
+\end{tikzpicture}
+\caption{O log guarda o histórico de escritas; o índice aponta só para a versão mais
+recente de cada chave viva. A chave 7 não está no índice porque foi apagada.}
+\label{fig:arquitetura}
+\end{figure}
+
+\subsection{Por que essa arquitetura}
+
+\begin{enumerate}
+  \item \textbf{Robustez a crash por construção.} Como o arquivo só cresce no fim, uma
+        interrupção no meio de uma escrita só pode estragar \emph{o último registro}.
+        Tudo o que veio antes está intacto. A recuperação, então, é só descartar esse
+        pedaço final (Seção~\ref{sec:recuperacao}).
+  \item \textbf{Escrita rápida.} Acrescentar no fim é o padrão de acesso mais barato para
+        um disco: não há busca de posição nem reescrita de páginas.
+  \item \textbf{Leitura com um acesso.} O índice transforma a busca por chave numa busca
+        por endereço: \cmd{GET} custa uma consulta $O(1)$ esperada na hash e um
+        \cmd{pread} no arquivo.
+  \item \textbf{Simplicidade.} O núcleo cabe em poucas centenas de linhas, o que reduz a
+        chance de erro. Correção é pré-requisito para desempenho na avaliação.
+  \item \textbf{Base para as próximas etapas.} Na Etapa 2 este log vira o
+        \emph{write-ahead log} de uma LSM-Tree, e o índice hash dá lugar a estruturas
+        ordenadas que suportam \cmd{SCAN}.
+\end{enumerate}
+
+Essa organização é a do Bitcask, usado em produção pelo banco Riak~\cite{bitcask}.
+Alternativas consideradas, vistas nas aulas~\cite{aulas}: \textbf{arquivo ordenado} (Aula~3) deixa o \cmd{SCAN} fácil,
+mas cada inserção custa $O(n)$ em deslocamentos; \textbf{hash em disco} com
+encadeamento ou hashing extensível (Aula~6) evita guardar o índice em RAM, mas exige
+atualizar páginas no lugar, o que complica a recuperação após crash; \textbf{árvore B+}
+(Aula~7) resolve \cmd{GET} e \cmd{SCAN} mas também atualiza páginas no lugar e é bem
+mais complexa. Para a Etapa 1, cujo foco é persistência e recuperação, o log
+append-only dá a maior robustez com o menor código.
+
+\subsection{Organização do código}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Arquivo & Responsabilidade \\
+\midrule
+\cmd{src/engine.hpp} & declarações: a classe \cmd{StorageEngine} e as estruturas \\
+\cmd{src/engine.cpp} & formato em disco, CRC-32, log, índice, recuperação, \cmd{verify} \\
+\cmd{src/main.cpp} & linha de comando (\cmd{init}, \cmd{run}, \cmd{verify}, \cmd{describe}) \\
+ & e protocolo JSON Lines \\
+\cmd{src/json.hpp} & biblioteca nlohmann/json (terceiros, licença MIT) \\
+\cmd{scripts/gerador.py} & gerador de workloads \\
+\cmd{scripts/testes.py} & bateria de testes, com o oráculo em Python \\
+\cmd{scripts/experimentos.py} & experimentos (gera os CSVs e os gráficos deste relatório) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%======================================================================
+\section{Formato em disco}\label{sec:formato}
+
+\subsection{Cabeçalho do arquivo}
+
+O \cmd{init} cria o \cmd{store.log} com um cabeçalho de 16 bytes: o \emph{magic number}
+\cmd{"ED2E"} (identifica o arquivo como nosso), a versão do formato, 4 bytes reservados
+e um CRC32 dos 12 bytes anteriores. Para que um crash durante o \cmd{init} nunca deixe
+um arquivo pela metade, o cabeçalho é escrito num arquivo temporário, sincronizado com
+\cmd{fsync} e então renomeado (\cmd{rename} é atômico em POSIX).
+
+\subsection{Registro}
+
+Cada operação de escrita vira um registro de $21 + N$ bytes (Figura~\ref{fig:registro}).
+Os inteiros são gravados em \emph{little-endian} explícito, então o arquivo não depende
+da máquina.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[font=\small, f/.style={draw, minimum height=0.9cm, align=center}]
+  \node[f, minimum width=2.0cm, fill=orange!15] (a) {CRC cab.\\\scriptsize u32};
+  \node[f, right=0pt of a, minimum width=1.2cm] (b) {tipo\\\scriptsize u8};
+  \node[f, right=0pt of b, minimum width=2.2cm] (c) {chave\\\scriptsize u64};
+  \node[f, right=0pt of c, minimum width=2.0cm] (d) {tamanho\\\scriptsize u32};
+  \node[f, right=0pt of d, minimum width=2.0cm, fill=orange!15] (e) {CRC valor\\\scriptsize u32};
+  \node[f, right=0pt of e, minimum width=3.0cm, fill=blue!6] (v) {valor\\\scriptsize $N$ bytes};
+  \draw[decorate, decoration={brace, amplitude=5pt, mirror}] ([yshift=-3pt]b.south west) --
+     node[below=6pt] {\scriptsize coberto pelo CRC do cabeçalho} ([yshift=-3pt]e.south east);
+  \draw[decorate, decoration={brace, amplitude=5pt}] ([yshift=3pt]v.north west) --
+     node[above=6pt] {\scriptsize coberto pelo CRC do valor} ([yshift=3pt]v.north east);
+  \node[above=2pt of a.north west, anchor=south west] {\scriptsize 0};
+  \node[above=2pt of e.north east, anchor=south east] {\scriptsize 21};
+\end{tikzpicture}
+\caption{Layout de um registro. Tipo 1 = PUT, tipo 2 = DELETE (com tamanho 0).}
+\label{fig:registro}
+\end{figure}
+
+\begin{itemize}
+  \item O campo \textbf{tamanho} é o que permite \textbf{valores de tamanho variável}: ele diz
+        onde o registro termina e onde começa o próximo. Limitamos a 512\,MiB por sanidade.
+  \item Usamos \textbf{dois CRCs}. O primeiro protege só o cabeçalho; assim podemos
+        confiar no campo \emph{tamanho} antes de ler o valor. Isso é o que permite
+        diferenciar, sem ambiguidade, um registro \emph{cortado por um crash} (cabeçalho
+        íntegro, mas o valor passa do fim do arquivo) de um registro \emph{corrompido}
+        (algum CRC não confere). Uma primeira versão com um único CRC precisava de uma
+        heurística para essa distinção e falhou em casos patológicos encontrados na
+        revisão (Seção~\ref{sec:testes}).
+  \item O CRC-32 detecta qualquer alteração de 1 bit e qualquer rajada de erros de até
+        32 bits; para erros aleatórios maiores, a chance de não detectar é $2^{-32}$.
+\end{itemize}
+
+Exemplo: \cmd{PUT(91, "abc")} ocupa $21 + 3 = 24$ bytes; um \cmd{DELETE} ocupa 21 bytes.
+
+%======================================================================
+\section{Operações}\label{sec:operacoes}
+
+\begin{description}
+  \item[\cmd{PUT(k, v)}] monta o registro, acrescenta ao fim do log e faz
+        \cmd{indice[k] = (offset do valor, |v|)}. Se \cmd{k} já existia, só o índice muda;
+        o valor antigo continua no arquivo, mas inalcançável (``morto'').
+        Custo: $O(|v|)$ para copiar e calcular o CRC.
+  \item[\cmd{GET(k)}] procura \cmd{k} no índice. Se não está, responde \cmd{not\_found};
+        se está, lê exatamente \cmd{tamanho} bytes no \cmd{offset}. Custo: $O(1)$ esperado
+        mais uma leitura. Se o valor ainda está no buffer de escrita (veja abaixo), é
+        copiado de lá, sem acesso ao disco.
+  \item[\cmd{DELETE(k)}] se \cmd{k} existe, grava um tombstone e remove \cmd{k} do índice.
+        A lápide é indispensável: sem ela, ao reabrir, o \cmd{PUT} antigo ``ressuscitaria''
+        a chave. Se \cmd{k} não existe, responde \cmd{not\_found} sem escrever nada.
+  \item[\cmd{SCAN(a, b)}] (adiantado da Etapa 2) devolve as chaves de $[a, b]$ em ordem
+        crescente. A hash não guarda ordem, então usamos duas estratégias corretas:
+        se o intervalo é mais estreito que o número de chaves, testamos cada chave do
+        intervalo na hash ($O(b-a)$, já em ordem); senão, filtramos todas as chaves e
+        ordenamos ($O(n \log n)$). Os registros são escritos na saída à medida que são
+        lidos, então um \cmd{SCAN} enorme não precisa caber na memória.
+\end{description}
+
+\paragraph{Buffer de escrita.} Os registros são acumulados num buffer em memória e
+enviados ao sistema operacional com uma única chamada \cmd{pwrite} a cada 1\,MiB ou,
+principalmente, \textbf{antes de qualquer resposta ser escrita} (Seção~\ref{sec:durabilidade}).
+Isso evita uma chamada de sistema por operação.
+
+%======================================================================
+\section{Persistência e durabilidade}\label{sec:durabilidade}
+
+Uma escrita passa por três lugares: o buffer do nosso programa, o \emph{cache} de páginas
+do sistema operacional e, finalmente, o disco. Cada tipo de falha apaga camadas
+diferentes:
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Falha & O que se perde & O que garante o dado \\
+\midrule
+crash do processo (\cmd{kill -9}) & buffer do programa & dado já entregue ao SO (\cmd{write}) \\
+queda de energia / kernel & buffer do programa e cache do SO & \cmd{fsync}/\cmd{fdatasync} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Nossa regra principal: \textbf{os registros do log são entregues ao SO antes de qualquer
+resposta ser gravada no arquivo de saída}. As respostas também ficam num buffer (64\,KiB)
+e, toda vez que ele é esvaziado, o buffer do log é esvaziado primeiro. Portanto, se uma
+resposta \cmd{ok} aparece no arquivo de saída, a operação correspondente sobrevive a um
+\cmd{kill -9}. É exatamente essa propriedade que os testes de crash verificam.
+
+Contra queda de energia, o \cmd{fdatasync} é caro (cerca de 0,14\,ms cada no nosso
+ambiente, cerca de 45 vezes o custo de uma operação inteira),
+então ele é configurável com \cmd{--sync}:
+
+\begin{itemize}
+  \item \cmd{everysec} (\textbf{padrão}): no máximo um \cmd{fdatasync} por segundo, parecido
+        com o \cmd{appendfsync everysec} do Redis~\cite{redis}. A checagem é feita a cada
+        escrita: se passou 1\,s desde o último \cmd{fdatasync}, faz outro. Enquanto chegam
+        escritas, uma queda de energia perde no máximo cerca de 1\,s delas; se as escritas
+        param e só vêm leituras, as últimas escritas ficam sem \cmd{fdatasync} até o fim do
+        \cmd{run}. O custo ficou dentro do ruído das medições (Seção~\ref{sec:experimentos}).
+  \item \cmd{always}: \cmd{fdatasync} a cada escrita, antes da resposta. Máxima garantia,
+        muito mais lento.
+  \item $N$: a cada $N$ escritas. \cmd{end}: só no fim do \cmd{run}.
+\end{itemize}
+
+Em todos os modos, o fim de cada \cmd{run} faz um \cmd{fdatasync} final. O \cmd{init}
+também sincroniza o diretório, para que a criação do arquivo seja durável: num sistema de
+arquivos, criar ou renomear um arquivo só fica garantido depois do \cmd{fsync} da pasta
+que o contém~\cite{pillai}.
+
+%======================================================================
+\section{Recuperação após crash}\label{sec:recuperacao}
+
+Toda vez que o engine abre (no início de cada \cmd{run}), a RAM está vazia. O índice é
+reconstruído relendo o log do início ao fim, numa leitura sequencial com buffer (um
+\cmd{std::ifstream}), para não fazer uma chamada de sistema por registro:
+
+\begin{lstlisting}
+abrir store.log com trava exclusiva (flock)
+conferir o cabeçalho do arquivo
+offset = 16
+enquanto offset < tamanho do arquivo:
+    ler e validar o registro em offset
+    se válido:
+        PUT    -> indice[chave] = (offset do valor, tamanho)
+        DELETE -> remover chave do índice
+        offset += 21 + tamanho
+    senão: classificar o problema e parar
+\end{lstlisting}
+
+Como o último registro de cada chave é o que vale, no final o índice é igual ao de antes
+do encerramento. A classificação do primeiro registro inválido é o coração da
+recuperação:
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}p{6.6cm}p{2.6cm}p{5.2cm}@{}}
+\toprule
+Situação & Diagnóstico & Ação do \cmd{run} \\
+\midrule
+cabeçalho do registro incompleto (menos de 21 bytes até o fim) & crash & corta o arquivo ali e segue \\
+cabeçalho íntegro, mas o valor passa do fim do arquivo & crash & corta o arquivo ali e segue \\
+só bytes zero até o fim do arquivo & crash (queda de energia) & corta o arquivo ali e segue \\
+registro completo com CRC errado ou cabeçalho inválido & corrupção & \textbf{recusa abrir} (código 3) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Por que essa divisão é segura.} Um crash interrompe a escrita de um registro e
+deixa no arquivo um \emph{prefixo} do que seria escrito, e prefixo de um registro é sempre
+``incompleto''. Já um registro inteiro que não confere não pode ter sido produzido por
+uma interrupção: alguém (disco, outro programa) alterou dados que já estavam
+confirmados. Nesse caso, descartar o trecho silenciosamente perderia dados confirmados
+sem aviso, então o engine prefere parar e apontar o problema. O operador pode então usar
+\cmd{engine verify --repair}, que corta o log no fim do último registro válido.
+
+\paragraph{Propriedade garantida.} Depois de um crash do \emph{processo} (como um
+\cmd{kill -9}), o estado recuperado é \textbf{exatamente} o estado após as $P$ primeiras
+operações do workload, para algum $P$ maior ou igual ao número de respostas já escritas.
+Ou seja: nada confirmado se perde, e nada aparece pela metade ou fora de ordem
+(\emph{consistência de prefixo}). Numa queda de energia, valem as garantias do
+\cmd{--sync} escolhido; e se o sistema de arquivos deixar lixo diferente de zero no fim do
+arquivo~\cite{pillai}, o \cmd{run} trata como corrupção e recusa abrir, e o
+\cmd{verify --repair} resolve.
+
+%======================================================================
+\section{Verificação de integridade}
+
+O comando \cmd{engine verify --data-dir DIR} percorre o log \emph{sem alterar nada},
+validando o cabeçalho do arquivo, o CRC do cabeçalho e o CRC do valor de cada registro,
+e imprime um relatório em JSON. Exemplo real: 1\,000 \cmd{PUT}s e um bit trocado no meio
+do arquivo:
+
+\begin{lstlisting}
+{
+  "deletes": 0,
+  "file_bytes": 31016,
+  "live_keys": 499,
+  "problem": {
+    "discardable_bytes": 15531,
+    "offset": 15485,
+    "reason": "value CRC mismatch"
+  },
+  "puts": 499,
+  "records": 499,
+  "status": "corrupted",
+  "valid_bytes": 15485
+}
+\end{lstlisting}
+
+O campo \cmd{status} vale \cmd{ok}; \cmd{ok\_recoverable}, quando há só um final cortado
+por crash, que o próximo \cmd{run} descarta (código de saída 0); ou \cmd{corrupted} (código
+de saída 1). Os contadores se referem aos registros válidos antes do problema.
+
+%======================================================================
+\section{Interface e protocolo}
+
+\begin{lstlisting}
+engine init     --data-dir DIR [--force]
+engine run      --data-dir DIR --input FILE --output FILE [--sync always|everysec|end|N]
+engine verify   --data-dir DIR [--repair]
+engine describe
+\end{lstlisting}
+
+O \cmd{run} lê uma operação JSON por linha e escreve uma resposta por linha, repetindo o
+\cmd{id}. Ele pode ser chamado várias vezes na mesma pasta: cada execução enxerga tudo o
+que as anteriores gravaram. Também entregamos um \cmd{Dockerfile} que gera uma imagem
+Linux amd64 com o executável em \cmd{/engine}, como sugerido no enunciado. A imagem aceita
+tanto \cmd{/engine init ...} quanto só \cmd{init ...} depois do nome da imagem.
+
+\subsection{Decisões sobre casos não especificados}
+
+O enunciado ainda não publicou o JSON Schema oficial. Adotamos as decisões abaixo, todas
+isoladas em poucas linhas do código para serem fáceis de ajustar:
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}p{6.2cm}p{8.4cm}@{}}
+\toprule
+Caso & Decisão \\
+\midrule
+\cmd{DELETE} de chave inexistente & \cmd{\{"status":"not\_found"\}} \\
+\cmd{SCAN} na Etapa 1 & implementado corretamente (resposta errada zera o workload) \\
+\cmd{SCAN} com \cmd{start > end} & \cmd{ok} com lista vazia \\
+linha que não é JSON, \cmd{op} desconhecida, campo faltando ou de tipo errado & \cmd{\{"id":..., "status":"error", "error":"motivo"\}} e o processamento continua \\
+valor que não é string & erro (os exemplos do enunciado só usam strings) \\
+chave fora de $[0, 2^{64}-1]$ ou não inteira & erro \\
+\cmd{id} ausente ou inválido & resposta com \cmd{"id":null} \\
+linha em branco & ignorada, sem resposta \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%======================================================================
+\section{Testes}\label{sec:testes}
+
+\subsection{Ferramentas}
+
+\begin{itemize}
+  \item \textbf{Gerador de workloads} (\cmd{scripts/gerador.py}): reprodutível por
+        \emph{seed}; distribuições de chave uniforme, sequencial, reversa, Zipf, hotspot
+        (90\% dos acessos em 10\% das chaves) e clustered; mistura de operações e tamanho
+        de valor configuráveis; opção de valores com caracteres difíceis (aspas, barras,
+        controle, acentos, emoji).
+  \item \textbf{Oráculo} (classe \cmd{Oraculo} em \cmd{scripts/testes.py}):
+        reimplementação independente da semântica, em Python e só em memória. Vários
+        arquivos podem ser executados em sequência, como vários \cmd{run} na mesma pasta.
+  \item \textbf{Comparação} (\cmd{scripts/testes.py}): exige exatamente uma resposta por
+        linha e compara cada resposta com a do oráculo.
+  \item \textbf{Checagem de crash} (função \cmd{estado\_e\_prefixo\_valido} em
+        \cmd{scripts/testes.py}): confere a consistência de prefixo descrita na
+        Seção~\ref{sec:recuperacao}.
+\end{itemize}
+
+\subsection{Bateria}
+
+O script \cmd{scripts/testes.py} executa 41 verificações, todas aprovadas:
+
+\begin{itemize}
+  \item CRC-32: os CRCs gravados no arquivo pelo engine conferem com o \cmd{zlib.crc32}
+        do Python, uma implementação de referência independente;
+  \item casos básicos e de erro escritos à mão (incluindo chave $2^{64}-1$, valor vazio,
+        escapes, emoji e linhas inválidas);
+  \item workloads aleatórios nas seis distribuições e um workload grande (300 mil
+        operações), comparados com o oráculo;
+  \item persistência: três \cmd{run} seguidos na mesma pasta, \cmd{init} que preserva os
+        dados, \cmd{init --force}, \cmd{run} sem \cmd{init};
+  \item valores de até 2\,MB e 60 mil operações (80\% \cmd{PUT}) em só 10 chaves;
+  \item \textbf{12 crashes reais}: o engine é morto com \cmd{kill -9} em momentos
+        aleatórios de um workload de 400 mil operações, nos quatro modos de \cmd{--sync};
+        o teste exige que o processo estivesse vivo, que houvesse respostas confirmadas e
+        que o estado recuperado seja consistente de prefixo;
+  \item integridade: final cortado, final zerado, lixo aleatório no fim, 1 bit trocado
+        no último registro e no meio do arquivo, \cmd{verify --repair};
+  \item concorrência: um segundo processo na mesma pasta é recusado (trava \cmd{flock}).
+\end{itemize}
+
+A última verificação é uma \textbf{varredura exaustiva} num store
+pequeno: corta o log em \emph{cada} tamanho possível (2\,705 cortes) e verifica
+que o engine sempre abre exatamente no estado dos registros completos que sobraram
+(nenhum registro inteiro se perde); depois troca um bit em \emph{cada}
+byte do arquivo (2\,720 posições) e verifica que o \cmd{verify} sempre acusa e o
+\cmd{run} sempre se recusa a abrir.
+
+\subsection{Problemas encontrados e corrigidos}
+
+Durante o desenvolvimento, revisamos o código procurando falhas na recuperação, no
+protocolo e nos próprios testes. Cada problema foi reproduzido antes de ser corrigido.
+Os principais:
+
+\begin{itemize}
+  \item a primeira versão tinha um único CRC por registro e decidia ``crash ou corrupção''
+        procurando um registro válido depois do erro. Isso falhava num valor que contivesse
+        os bytes de um registro, e tratava como crash a corrupção do último registro. O
+        CRC separado do cabeçalho resolveu os dois casos sem heurística;
+  \item \cmd{SCAN} percorria o índice inteiro mesmo para intervalos pequenos; o caminho
+        que testa cada chave do intervalo resolveu esse caso (experimento E7);
+  \item um \cmd{SCAN} muito largo montava toda a resposta na memória; agora é transmitido;
+  \item um \cmd{id} com aninhamento profundo derrubava o processo; chave \cmd{-0} era
+        rejeitada; e o oráculo divergia do engine em BOM, \cmd{NaN} e quebras de linha;
+  \item os testes de crash podiam passar sem verificar nada (nenhuma resposta confirmada,
+        ou processo que terminou sozinho), e o código de saída do engine era ignorado.
+\end{itemize}
+
+%======================================================================
+\section{Experimentos}\label{sec:experimentos}
+
+\subsection{Metodologia}
+
+Todos os números vêm de \cmd{scripts/experimentos.py}, que gera os workloads com seeds
+fixas, roda o executável compilado com \cmd{-O2} e grava os CSVs em
+\cmd{relatorio/resultados/}. Em E1,
+E2, E3, E4 e E6, cada ponto é a mediana de 5 execuções; E5 mede tamanhos de arquivo, que
+não variam, e E7 já é uma média sobre 2 mil consultas, então ambos rodam uma vez. Em E1,
+E2, E3 e E6, o tempo é o \emph{de parede} do processo \cmd{engine run} inteiro (abrir, ler
+e interpretar JSON, executar e escrever as respostas). Em E4 e E7, usamos os tempos que o
+próprio engine mede e imprime (abertura do store e execução das operações), para isolar o
+custo que queremos observar. Valores de 100 bytes, salvo indicação. Ambiente: máquina
+virtual com processador Intel Xeon de 2,1\,GHz (4 núcleos), Linux 6.18, sistema de
+arquivos ext4, GCC 13.3. Por ser uma máquina virtual compartilhada, há variação perceptível
+entre execuções (no E3, dois modos que fazem o mesmo trabalho diferiram 16\%); as
+conclusões abaixo dependem das tendências, não dos valores exatos.
+
+\subsection{E1 --- Vazão}
+
+Três workloads por tamanho: carga com \cmd{PUT} em chaves uniformes, depois só \cmd{GET}
+sorteando chaves do mesmo intervalo e depois uma mistura 50/50 com chaves em distribuição
+Zipf. Como as chaves da carga são sorteadas com repetição, cerca de 37\% dos \cmd{GET}s
+procuram chaves que nunca foram gravadas e respondem \cmd{not\_found}.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.62\textwidth]{e1_vazao.pdf}
+\caption{Vazão (mil operações por segundo) em função do tamanho do workload.}
+\label{fig:vazao}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+operações & \cmd{PUT}/s & \cmd{GET}/s & misto/s \\
+\midrule
+100\,mil & 323\,003 & 384\,438 & 331\,916 \\
+300\,mil & 280\,137 & 350\,155 & 319\,099 \\
+1 milhão & 294\,024 & 329\,492 & 285\,903 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+O engine faz entre 280 e 385 mil operações por segundo, ou seja, de 2,6 a 3,6\,$\mu$s por
+operação, incluindo ler e interpretar o JSON e escrever a resposta. O \cmd{PUT} oscila em
+torno de 300 mil por segundo; o \cmd{GET} e o misto caem um pouco com o tamanho (de 384
+para 329 mil e de 332 para 286 mil), provavelmente porque, com mais chaves, a tabela hash
+deixa de caber no cache do processador e cada busca passa a ir à RAM.
+Parte do tempo vai para interpretar o JSON com uma biblioteca genérica; um parser feito só
+para o formato das operações poderia ser mais rápido, mas preferimos manter o código
+simples nesta etapa.
+
+\subsection{E2 --- Tamanho do valor}
+
+Até 128\,MB de dados por ponto (no máximo 200 mil operações), gravados e depois
+lidos em ordem aleatória.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.62\textwidth]{e2_tamanho_valor.pdf}
+\caption{Vazão em MB/s em função do tamanho do valor.}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+valor & \cmd{PUT}/s & \cmd{PUT} MB/s & \cmd{GET}/s & \cmd{GET} MB/s \\
+\midrule
+64\,B & 373\,226 & 23,9 & 356\,692 & 22,8 \\
+1\,KB & 80\,754 & 82,7 & 107\,017 & 109,6 \\
+16\,KB & 6\,210 & 101,7 & 9\,170 & 150,2 \\
+256\,KB & 377 & 98,9 & 489 & 128,3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Com valores pequenos, o custo fixo por operação domina (MB/s baixo). A partir de alguns
+KB, o custo passa a ser proporcional ao tamanho e a vazão se estabiliza perto de
+100\,MB/s na escrita e de 130 a 150\,MB/s na leitura. Os dois tempos incluem trabalhos
+diferentes: o de escrita inclui interpretar os escapes do JSON de cada valor, calcular o
+CRC, copiar o valor para o log e o \cmd{fdatasync} final; o de leitura inclui reabrir o
+store (reler o log conferindo os CRCs) e escrever cada valor, com escapes, na saída.
+
+\subsection{E3 --- Custo do \cmd{fsync}}
+
+50 mil \cmd{PUT}s de 100 bytes em cada política de \cmd{--sync}.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.62\textwidth]{e3_sync.pdf}
+\caption{\cmd{PUT}s por segundo para cada política de durabilidade.}
+\label{fig:fsync}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\cmd{--sync} & \cmd{always} & 10 & 100 & 1000 & \cmd{everysec} & \cmd{end} \\
+\midrule
+\cmd{PUT}/s & 7\,013 & 47\,215 & 167\,241 & 288\,075 & 289\,923 & 337\,085 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Um \cmd{fdatasync} custa cerca de 0,14\,ms neste ambiente (o inverso dos 7 mil
+\cmd{PUT}s por segundo do modo \cmd{always}), muito mais que uma operação inteira (cerca
+de 3\,$\mu$s). Por isso \cmd{always} é de 40 a 50 vezes mais lento que os modos sem
+sincronização frequente, e sincronizar a cada $N$ escritas fica no meio do caminho. Neste
+teste curto (cerca de 0,15\,s), \cmd{everysec} e \cmd{end} fazem o mesmo trabalho (um
+único \cmd{fdatasync} no fim), e a diferença de 16\% na tabela é ruído da máquina: rodando
+os dois modos alternadamente, 10 vezes cada, as medianas foram 0,156\,s e 0,158\,s. Para
+ver o \cmd{everysec} de fato agindo, medimos também 1 milhão de \cmd{PUT}s (cerca de
+3,5\,s, com um \cmd{fdatasync} por segundo), três vezes em cada modo: \cmd{everysec}
+levou de 3,3 a 3,5\,s e \cmd{end}, de 3,2 a 3,4\,s, uma diferença de poucos por cento.
+Como o \cmd{everysec}, enquanto chegam escritas, limita a perda numa queda de energia a
+cerca de 1\,s delas (Seção~\ref{sec:durabilidade}), ele é o padrão. Nenhum modo perde
+dados num \cmd{kill -9}.
+
+\subsection{E4 --- Reabertura e memória}
+
+O store é carregado com $n$ chaves sequenciais (valores de 16 bytes) e depois reaberto
+para uma única leitura. Medimos o tempo de reconstrução do índice e o pico de memória do
+processo.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{e4_reabertura_memoria.pdf}
+\caption{Tempo de reabertura e pico de memória em função do número de chaves.}
+\label{fig:reabertura}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+chaves & log (MB) & reabertura (s) & memória (MB) & bytes por chave \\
+\midrule
+100\,mil & 3,7 & 0,013 & 14,7 & 154 \\
+300\,mil & 11,1 & 0,040 & 20,3 & 71 \\
+1 milhão & 37,0 & 0,142 & 60,8 & 64 \\
+3 milhões & 111,0 & 0,749 & 206,1 & 72 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A memória cresce linearmente com o número de chaves: \textbf{cerca de 70 bytes por chave}
+(com poucas chaves, o custo fixo do processo pesa na divisão). Desses, só 20 são
+informação útil (chave, posição e tamanho); o resto é a estrutura do
+\cmd{std::unordered\_map}, que aloca um nó por chave e mantém um vetor de \emph{buckets}.
+Projetando, 100 milhões de chaves exigiriam cerca de 7\,GB de RAM só para o índice,
+independentemente do tamanho dos valores.
+
+A reabertura cresce com o número de registros, porque cada um é lido, tem o CRC conferido
+e é inserido na tabela hash: cerca de 0,14\,$\mu$s por registro até 1 milhão de chaves.
+O ponto de 3 milhões sai acima do linear (0,25\,$\mu$s por registro), provavelmente porque
+a tabela é redimensionada várias vezes durante a leitura e deixa de caber no cache; isso é
+uma inferência, não foi medido. De todo modo, o tempo cresce sem limite junto com o log, já que nada é
+descartado (E5).
+
+\subsection{E5 --- Espaço ocupado}
+
+10 mil chaves recebem 8 rodadas de 50 mil \cmd{PUT}s (valores de 100 bytes). ``Dados
+vivos'' é o tamanho que o log teria se guardasse só a última versão de cada chave.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.62\textwidth]{e5_espaco.pdf}
+\caption{Tamanho do log contra o tamanho dos dados vivos.}
+\label{fig:espaco}
+\end{figure}
+
+O log cresce linearmente com o número de escritas (121 bytes por \cmd{PUT}), enquanto os
+dados vivos ficam constantes em 1,21\,MB. Depois de 400 mil \cmd{PUT}s o log tem
+48,4\,MB, \textbf{40 vezes} o necessário. Sem compactação, essa razão cresce sem limite
+num workload com muitas sobrescritas.
+
+\subsection{E6 --- Distribuição das chaves}
+
+300 mil operações (50\% \cmd{PUT}, 50\% \cmd{GET}) sobre 100 mil chaves possíveis, partindo
+de um store vazio, em cada uma das seis distribuições do gerador.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.62\textwidth]{e6_distribuicoes.pdf}
+\caption{Vazão do workload misto em cada distribuição de chaves.}
+\label{fig:distribuicoes}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & uniforme & sequencial & reversa & Zipf & hotspot & clustered \\
+\midrule
+ops/s & 332\,006 & 406\,510 & 459\,423 & 394\,128 & 356\,603 & 368\,663 \\
+\cmd{GET}s com chave & 48\% & 42\% & 42\% & 85\% & 85\% & 48\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Todas as distribuições ficam entre 330 e 460 mil operações por segundo: como o índice é
+uma hash, a ordem e a concentração das chaves não mudam a complexidade, só o aproveitamento
+da cache. As mais rápidas são
+a sequencial e a reversa, provavelmente porque chaves consecutivas caem em posições vizinhas
+da tabela (a hash de inteiros da biblioteca padrão do GCC é a própria chave), o que aproveita
+melhor a cache do processador; isso é uma inferência, não foi medido. A linha de baixo da
+tabela mostra quantos \cmd{GET}s encontraram a chave. Um \cmd{not\_found} é mais barato,
+porque não lê o valor nem o escreve na saída, mas aqui outro efeito pesa mais: Zipf, com
+85\% de acertos, ficou 19\% mais rápido que a uniforme, com 48\%, provavelmente porque as
+poucas chaves populares ficam na cache do processador (também uma inferência). Hotspot
+ficou cerca de 10\% abaixo de Zipf, com a mesma proporção de acertos; não investigamos a
+causa.
+
+\subsection{E7 --- \cmd{SCAN} e \cmd{GET}}
+
+2 mil consultas por ponto. No caso \emph{denso}, as chaves são $0, 1, 2, \ldots$ e cada
+\cmd{SCAN} cobre um intervalo de largura sorteada entre 1 e 100, devolvendo cerca de 50
+chaves em média. No caso \emph{esparso}, as chaves são $0, 1000, 2000, \ldots$, então o
+intervalo precisa ser mil vezes mais largo (até 100 mil) para conter as mesmas cerca de 50
+chaves.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.62\textwidth]{e7_scan.pdf}
+\caption{Tempo por operação (escala log) em função do número de chaves.}
+\label{fig:scan}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+chaves & \cmd{GET} (ms) & \cmd{SCAN} denso (ms) & \cmd{SCAN} esparso (ms) \\
+\midrule
+10\,mil & 0,0020 & 0,033 & 0,052 \\
+100\,mil & 0,0020 & 0,031 & 0,351 \\
+1 milhão & 0,0029 & 0,031 & 0,457 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+O \cmd{GET} fica entre 2 e 3\,$\mu$s, como esperado de uma hash. O \cmd{SCAN} denso
+também é praticamente constante, porque testa no máximo 100 chaves por consulta. O
+esparso devolve o mesmo número de chaves, mas custa até 15 vezes mais: o custo não depende
+do tamanho da resposta, e sim da largura do intervalo ou do número total de chaves (o
+menor dos dois). Uma estrutura ordenada responderia os dois casos em $O(\log n + k)$, que
+é o objetivo da Etapa 2.
+
+%======================================================================
+\section{Limitações e próximos passos}
+
+\begin{itemize}
+  \item \textbf{Índice inteiro em RAM.} Cada chave viva custa cerca de 70 bytes
+        de memória (Figura~\ref{fig:reabertura}). Com chaves demais para a RAM disponível, o engine não funciona; os
+        valores, porém, ficam só no disco, então datasets com valores grandes cabem.
+  \item \textbf{O log só cresce.} Sobrescritas e remoções deixam registros mortos que nunca
+        são reaproveitados (Figura~\ref{fig:espaco}). Falta \emph{compactação}: reescrever
+        só os registros vivos num arquivo novo e trocá-lo atomicamente.
+  \item \textbf{Reabertura proporcional ao log.} Cada \cmd{run} relê o log inteiro. Um
+        arquivo de ``dicas'' (só chave e posição) ou \emph{snapshots} do índice reduziriam
+        esse tempo.
+  \item \textbf{\cmd{SCAN} sem ordem.} O custo depende da largura do intervalo ou do número
+        total de chaves, não do tamanho da resposta (Figura~\ref{fig:scan}); intervalos
+        largos exigem filtrar o índice inteiro e ordenar o resultado.
+  \item \textbf{\cmd{GET} não revalida o CRC.} O CRC é conferido ao abrir o store e no
+        \cmd{verify}; um valor que se corrompa no disco \emph{durante} um \cmd{run} seria
+        devolvido sem aviso. Conferir o CRC do valor a cada leitura custaria pouco e fica
+        como melhoria.
+  \item \textbf{Interpretação de JSON} com uma biblioteca genérica; um parser feito só
+        para o formato das operações poderia reduzir o custo das operações pequenas.
+\end{itemize}
+
+Na \textbf{Etapa 2}, o plano é transformar o log em \emph{write-ahead log} de uma LSM-Tree:
+uma \emph{memtable} ordenada em RAM é despejada periodicamente em arquivos ordenados e
+imutáveis (SSTables) com índice esparso, o que dá \cmd{SCAN} em $O(\log n + k)$, tira o
+índice completo da RAM e permite compactação por intercalação de $N$ caminhos (Aula~5).
+
+%======================================================================
+\section*{Uso de IA}
+\addcontentsline{toc}{section}{Uso de IA}
+Ferramentas de IA generativa foram usadas como apoio na implementação, nos testes, na
+revisão e na redação. O grupo revisou o código e é responsável pelas decisões e pela
+interpretação dos resultados. (A seção completa \emph{AI-Assisted Engineering} será
+entregue na Etapa 3, como pede o enunciado.)
+
+\begin{thebibliography}{9}
+\bibitem{bitcask} J. Sheehy e D. Smith. \emph{Bitcask: A Log-Structured Hash Table for
+  Fast Key/Value Data}. Basho Technologies, 2010.
+\bibitem{redis} Redis. \emph{Redis persistence} (AOF, \cmd{appendfsync}).
+  \url{https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/}
+\bibitem{pillai} T. S. Pillai et al. \emph{All File Systems Are Not Created Equal: On the
+  Complexity of Crafting Crash-Consistent Applications}. OSDI, 2014.
+\bibitem{aulas} U. de Paula. Notas de aula de Estrutura de Dados II (Aulas 3, 5, 6 e 7),
+  UFRRJ, 2026.
+\end{thebibliography}
+
+\end{document}
