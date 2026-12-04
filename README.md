@@ -24,7 +24,6 @@ Não usamos nenhum banco de dados nem biblioteca de armazenamento. A única bibl
 | `bash` | a que vem com o Linux | executar o `run.sh` |
 | `g++` | 9 ou mais novo, com C++17 (testado com 13.3.0) | compilar o engine |
 | `python3` | 3.9 ou mais novo (testado com 3.13) | testes do grupo e gerador de workloads |
-| `matplotlib` | opcional | só para refazer os gráficos dos experimentos |
 
 No Ubuntu ou Debian, o compilador e o Python saem com:
 
@@ -58,7 +57,7 @@ Se o shell responder `Permission denied`, o arquivo perdeu a permissão de execu
 
 ### Validação pública
 
-Com os arquivos de validação da disciplina (`workloads/public/` e `scripts/check_results.py`) copiados para a raiz do projeto, a validação é feita em dois processos seguidos, com a mesma pasta de dados. Os dois devem imprimir `PASS`.
+Com os arquivos de validação da disciplina (`workloads/public/` e `scripts/check_results.py`, do arquivo "Workload Publico" do Moodle) copiados para a raiz do projeto, a validação é feita em dois processos seguidos, com a mesma pasta de dados. Os dois devem imprimir `PASS`.
 
 ```bash
 ./run.sh --data-dir ./data-publica --input workloads/public/persistence-setup.jsonl --output setup-results.jsonl
@@ -67,10 +66,6 @@ python scripts/check_results.py workloads/public/persistence-setup.expected.json
 ./run.sh --data-dir ./data-publica --input workloads/public/persistence-restart.jsonl --output restart-results.jsonl
 python scripts/check_results.py workloads/public/persistence-restart.expected.jsonl restart-results.jsonl
 ```
-
-### Opção extra do `run.sh`
-
-`--sync MODO` controla quando o engine chama `fdatasync`, que obriga o sistema operacional a gravar os dados fisicamente no disco. Os modos são `everysec` (padrão, no máximo uma vez por segundo), `always` (a cada escrita, o mais seguro e o mais lento), `end` (só no fim da execução) ou um número `N` (a cada N escritas). Qualquer que seja o modo, ao terminar a execução o engine sempre sincroniza o que ainda faltava.
 
 ## 📨 Protocolo (JSON Lines)
 
@@ -105,8 +100,6 @@ Qualquer falha numa operação (JSON inválido, operação desconhecida, campo f
 
 O `VERIFY` relê o `store.log` inteiro, confere os códigos de verificação (CRC) de todos os registros e compara o resultado com o índice que está na memória: as mesmas chaves, apontando para as mesmas posições. Por ler o arquivo todo, ele é pensado para ser chamado de vez em quando, e não a cada operação.
 
-Além do que o enunciado pede, o engine aceita `{"op": "scan", "start": A, "end": B}`, que devolve em `records` as chaves do intervalo `A <= key <= B` em ordem crescente. O `SCAN` não é requisito desta entrega e ficou porque já estava pronto e testado.
-
 ## 🧱 Arquitetura
 
 O código tem três arquivos:
@@ -118,7 +111,7 @@ O código tem três arquivos:
 
 **Leitura.** Um `GET` procura a chave no índice (`std::unordered_map`, uma tabela hash com encadeamento) e, se ela existe, lê o valor com um único `pread` na posição guardada.
 
-**Durabilidade.** Uma resposta só é escrita no arquivo de saída **depois** que os registros correspondentes foram entregues ao sistema operacional. Por isso, se o processo for morto no meio (`kill -9`), toda resposta `ok` que chegou ao arquivo de saída corresponde a um dado que está no `store.log`. Contra queda de energia, o que vale é a política de `fdatasync` escolhida com `--sync`.
+**Durabilidade.** Uma resposta só é escrita no arquivo de saída **depois** que os registros correspondentes foram entregues ao sistema operacional. Por isso, se o processo for morto no meio (`kill -9`), toda resposta `ok` que chegou ao arquivo de saída corresponde a um dado que está no `store.log`. Além disso, o engine chama `fdatasync` (que obriga o sistema operacional a gravar fisicamente no disco) no máximo uma vez por segundo e sempre no fim da execução.
 
 **Reinicialização.** O índice vive na RAM e se perde quando o programa termina. Ao abrir a pasta de dados, o engine relê o log do começo ao fim, confere o CRC de cada registro e reconstrói o índice: para cada chave vale o último registro, e uma lápide remove a chave.
 
@@ -153,31 +146,22 @@ Há dois CRCs por registro, e não um, por um motivo prático. Quando o CRC do c
 ## 🧪 Testes do grupo
 
 ```bash
-python3 tests/testes.py            # bateria completa: 45 verificações, cerca de 1 minuto
-python3 tests/testes.py --rapido   # versão curta: 37 verificações
+python3 tests/testes.py            # bateria completa: 29 verificações, cerca de 30 segundos
+python3 tests/testes.py --rapido   # versão curta: 25 verificações
+python3 tests/workloads_relatorio.py   # os dois workloads do relatório (público + 100 mil operações)
 ```
 
-Os testes compilam o engine sozinhos quando necessário e comparam cada resposta com um **oráculo**, uma segunda implementação bem simples do mesmo comportamento feita com um dicionário do Python. Eles cobrem os casos de erro escritos à mão, workloads aleatórios com seis distribuições de chaves (uniforme, sequencial, reversa, Zipf, hotspot e clustered), persistência entre execuções, valores de até 2 MB, `kill -9` em momentos aleatórios, arquivo cortado e bits trocados em cada byte do arquivo, o `VERIFY` detectando um bit trocado com o engine aberto, dois processos na mesma pasta e o contrato do `run.sh` reproduzindo a validação pública (caminhos relativos, pasta de dados nova e dois processos seguidos). Cada verificação imprime `[OK]` ou `[FALHA]`, e o script termina com código 0 só se tudo passar.
+Os testes compilam o engine sozinhos quando necessário e comparam cada resposta com um **oráculo**, uma segunda implementação bem simples do mesmo comportamento feita com um dicionário do Python. Eles cobrem os casos de erro escritos à mão, workloads aleatórios com seis distribuições de chaves (uniforme, sequencial, reversa, Zipf, hotspot e clustered), persistência entre execuções, valores de até 2 MB, arquivo cortado no fim, lixo e bits trocados no arquivo, o `VERIFY` detectando um bit trocado com o engine aberto, `kill -9` no meio da execução, dois processos na mesma pasta e o `run.sh` com o workload público da disciplina (caminhos relativos e dois processos seguidos). Cada verificação imprime `[OK]` ou `[FALHA]`, e o script termina com código 0 só se tudo passar.
 
-Outros scripts em `tests/`:
+Para gerar outros workloads:
 
 ```bash
 python3 tests/gerador.py --ops 1000 --keys 100 --dist zipf --mix put=50,get=40,delete=10 --seed 1 --out w.jsonl
-python3 tests/experimentos.py      # medições usadas no relatório (relatorio/resultados e relatorio/figuras)
 ```
 
-## 🛠️ Comandos extras do engine
+## 🔢 Códigos de saída
 
-O executável `build/engine` (criado pelo `run.sh`) tem outros comandos, úteis para depurar:
-
-```bash
-build/engine verify   --data-dir PASTA            # confere o store.log e imprime um laudo em JSON
-build/engine verify   --data-dir PASTA --repair   # corta o arquivo no último registro válido
-build/engine init     --data-dir PASTA [--force]  # cria o store vazio (--force apaga o que existia)
-build/engine describe                             # resumo do engine em JSON
-```
-
-Códigos de saída: `0` ok, `1` o `verify` encontrou corrupção, `2` uso incorreto, `3` erro de execução (por exemplo, store corrompido ou disco cheio).
+`0` execução normal, `2` uso incorreto (opção faltando ou desconhecida), `3` erro de execução (por exemplo, `store.log` corrompido ou disco cheio). Erros numa operação do workload não encerram o programa: viram uma resposta com `"status": "error"` e o campo `message`.
 
 ## ⚠️ Limitações conhecidas
 
@@ -202,8 +186,9 @@ ed2-storage-engine/
 ├── tests/
 │   ├── testes.py       # bateria de testes com oráculo
 │   ├── gerador.py      # gerador de workloads
-│   └── experimentos.py # experimentos do relatório
-├── relatorio/          # fontes do report.pdf, figuras e tabelas dos experimentos
+│   ├── workloads_relatorio.py  # os dois workloads usados no relatório
+│   └── workload-publico/       # cópia do workload público (Moodle, 20/11)
+├── relatorio/          # fonte do report.pdf (report.md) e script que gera o PDF
 ├── report.pdf          # relatório (2 a 4 páginas)
 ├── .gitignore          # build/, pastas de dados e respostas geradas
 └── .gitattributes      # run.sh sempre com fim de linha do Linux
@@ -211,10 +196,11 @@ ed2-storage-engine/
 
 ## 📦 Entrega
 
-A entrega é um único arquivo `ED2_2026_2_grupo-XX.zip` (XX = número do grupo) com `README.md`, `run.sh`, `src/`, `tests/` e `report.pdf` na raiz, sem executáveis, pastas de dados ou arquivos gerados. Criado num Linux, o zip guarda a permissão de execução do `run.sh`:
+A entrega é um único arquivo `ED2_2026_2_grupo-BSY.zip` (o grupo não tem número, então usamos as iniciais Beatriz, Samara e Yago) com `README.md`, `run.sh`, `src/`, `tests/` e `report.pdf` na raiz, sem executáveis, pastas de dados ou arquivos gerados. Criado num Linux, o zip guarda a permissão de execução do `run.sh`:
 
 ```bash
-zip -r ED2_2026_2_grupo-XX.zip README.md run.sh src tests report.pdf -x '*/__pycache__/*'
+chmod +x run.sh
+zip -r ED2_2026_2_grupo-BSY.zip README.md run.sh src tests report.pdf -x '*/__pycache__/*'
 ```
 
 ## 📄 License
