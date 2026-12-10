@@ -1,75 +1,51 @@
 # ed2-storage-engine
 
-Storage engine chave-valor persistente escrito em C++17, com as operações `PUT`, `GET`, `DELETE` e `VERIFY`. Trabalho de Estrutura de Dados 2, UFRRJ 2026/2, entrega única **Persistent Storage Engine** (prazo: 07/12/2026, apresentação em 08/12/2026).
+Storage engine chave-valor persistente escrito em C++17, no estilo *Bitcask*: um log em disco onde só se acrescenta no fim, com CRC-32 em cada registro, um índice hash em memória e recuperação automática depois de um crash. Suporta as operações `PUT`, `GET`, `DELETE` e `VERIFY`, recebidas em JSON Lines.
 
-## 👥 Integrantes
+Projeto feito na disciplina de Estrutura de Dados 2, UFRRJ, 2026/2.
 
-- Beatriz Fernandes Gama de Lima
-- Samara Sena Cocivera de Léo
-- Yago Welsing Rodrigues Pereira
+## 📌 O que o projeto faz
 
-## 📌 Visão geral
+O engine guarda pares `(chave, valor)` em disco. A chave é um inteiro sem sinal de 64 bits e o valor é um texto de tamanho variável. Um `PUT` numa chave que já existe substitui o valor anterior, e os dados continuam disponíveis depois que o programa termina e é executado de novo com a mesma pasta de dados, inclusive se ele for interrompido no meio (`kill -9`).
 
-O engine guarda pares `(chave, valor)` em disco. A chave é um inteiro sem sinal de 64 bits e o valor é um texto de tamanho variável. Um `PUT` numa chave que já existe substitui o valor anterior, e os dados continuam disponíveis depois que o programa termina e é executado de novo com o mesmo `--data-dir`.
+Não há banco de dados nem biblioteca de armazenamento por baixo: o formato do arquivo, o índice, a recuperação e a verificação de integridade foram escritos do zero. A única biblioteca de terceiros é a [nlohmann/json](https://github.com/nlohmann/json) 3.11.3, usada só para ler e escrever JSON. Ela é um único arquivo de cabeçalho, já incluído em `src/json.hpp`.
 
-A ideia central é a de um **arquivo sequencial com acesso direto por índice**. Toda escrita (`PUT` ou `DELETE`) é **acrescentada no fim** de um único arquivo, o `store.log`, e nada do que já foi gravado é sobrescrito. Na memória fica só um **índice hash** que diz, para cada chave viva, em que posição do arquivo está o valor mais recente e quantos bytes ele tem. Assim um `GET` custa uma consulta à tabela hash mais **uma única leitura** no disco. Os valores **não ficam na RAM**: o conjunto de dados pode ser bem maior que a memória, e o que precisa caber nela é só o índice, que ocupa cerca de 70 bytes por chave viva. Esse desenho é conhecido como *Bitcask*.
+## 🧱 Como funciona
 
-Não usamos nenhum banco de dados nem biblioteca de armazenamento. A única biblioteca de terceiros é a [nlohmann/json](https://github.com/nlohmann/json) 3.11.3, usada para ler e escrever JSON. Ela é um único arquivo de cabeçalho, já incluído em `src/json.hpp`, então não há nada para baixar.
-
-## 🔧 Pré-requisitos
-
-| Ferramenta | Versão | Para quê |
-|---|---|---|
-| Linux | qualquer distribuição atual | o engine usa chamadas do sistema (`pread`, `pwrite`, `fdatasync`, `flock`) que só existem em sistemas Unix |
-| `bash` | a que vem com o Linux | executar o `run.sh` |
-| `g++` | 9 ou mais novo, com C++17 (testado com 13.3.0) | compilar o engine |
-| `python3` | 3.9 ou mais novo (testado com 3.13) | testes do grupo e gerador de workloads |
-
-No Ubuntu ou Debian, o compilador e o Python saem com:
-
-```bash
-sudo apt install g++ python3
+```
+            RAM                                   disco (store.log)
+  ┌──────────────────────┐        ┌────────┬─────────────┬─────────────┬────────────────┬───────────┐
+  │ índice hash          │        │ cabeç. │ PUT 10 alfa │ PUT 20 beta │ PUT 10 alfa-v2 │ DELETE 20 │ → só cresce
+  │ 10 → (posição, tam.) ├───────────────────────────────────────────────▶               │           │
+  └──────────────────────┘        └────────┴─────────────┴─────────────┴────────────────┴───────────┘
 ```
 
-## 🚀 Como executar
+A ideia central é a de um **arquivo sequencial com acesso direto por índice**. Toda escrita é **acrescentada no fim** de um único arquivo, o `store.log`, e nada do que já foi gravado é sobrescrito. Na memória fica só um **índice hash** que diz, para cada chave viva, em que posição do arquivo está o valor mais recente e quantos bytes ele tem.
 
-O ponto de entrada é o `run.sh`, no formato pedido no guia de submissão:
+**Escrita.** Um `PUT` monta um registro (cabeçalho de 21 bytes mais o valor), acrescenta esse registro ao fim do log e atualiza o índice com a posição do novo valor. Um `DELETE` acrescenta um registro "lápide" (*tombstone*), sem valor, e tira a chave do índice. Os registros passam por um buffer de 1 MiB antes de irem para o sistema operacional, para não gastar uma chamada de sistema por operação.
 
-```bash
-./run.sh --data-dir CAMINHO --input CAMINHO --output CAMINHO
-```
+**Leitura.** Um `GET` procura a chave no índice e, se ela existe, lê o valor com um único `pread` na posição guardada. Os valores não ficam na RAM: o conjunto de dados pode ser maior que a memória, e o que precisa caber nela é só o índice.
 
-Na primeira execução, e sempre que algum arquivo de `src/` mudar, o `run.sh` **compila o engine sozinho** em `build/engine`, com o comando abaixo, e depois o executa. As mensagens da compilação vão para a saída de erro, e não para o arquivo de respostas.
+**Índice.** O índice é um `std::unordered_map<uint64_t, posição>`, uma tabela hash com tratamento de colisões por encadeamento. Quando o número de chaves passa o número de compartimentos (fator de carga 1), a tabela dobra e redistribui as chaves, o que mantém a busca em tempo constante na média. Cada chave viva ocupa cerca de 50 bytes de RAM (medido: ~49 MB para 1 milhão de chaves).
 
-```bash
-g++ -std=c++17 -O2 -Wall -Wextra -o build/engine src/main.cpp src/engine.cpp
-```
+**Durabilidade.** Uma resposta só é escrita na saída **depois** que os registros correspondentes foram entregues ao sistema operacional. Por isso, se o processo for morto no meio, toda resposta `ok` já emitida corresponde a um dado que está no `store.log`. Além disso, o engine chama `fdatasync` (que obriga o sistema a gravar fisicamente no disco) no máximo uma vez por segundo e sempre no fim da execução. Numa queda de energia, o pior caso é perder o último segundo de escritas.
 
-O script cria a pasta de dados se ela não existir, processa as operações na ordem em que aparecem e escreve exatamente uma resposta JSON por linha no arquivo de saída. Os caminhos podem ser relativos ao diretório de onde o script é chamado. Rodar de novo com o mesmo `--data-dir` reabre os dados gravados antes.
+**Reabertura.** O índice vive na RAM e se perde quando o programa termina. Ao abrir a pasta de dados, o engine relê o log do começo ao fim, confere o CRC de cada registro e reconstrói o índice: para cada chave vale o último registro, e uma lápide remove a chave.
 
-Exemplo, na raiz do projeto:
+**Recuperação após crash.** Se o último registro estiver incompleto (o programa morreu no meio de uma escrita), ele é descartado e o arquivo é cortado no fim do último registro válido. Se um registro **completo** estiver com o CRC errado, isso não é rastro de crash, é dano nos dados: o engine se recusa a abrir (código de saída 3) e informa a posição do problema, em vez de responder com dados possivelmente errados.
 
-```bash
-./run.sh --data-dir ./dados --input workload.jsonl --output respostas.jsonl
-```
+**Um processo por pasta.** O `store.log` é travado com `flock` enquanto o engine está aberto, então um segundo processo na mesma pasta é recusado e os registros dos dois nunca se misturam.
 
-Se o shell responder `Permission denied`, o arquivo perdeu a permissão de execução (acontece ao extrair o zip no Windows, por exemplo). Basta rodar `chmod +x run.sh`.
-
-### Validação pública
-
-Com os arquivos de validação da disciplina (`workloads/public/` e `scripts/check_results.py`, do arquivo "Workload Publico" do Moodle) copiados para a raiz do projeto, a validação é feita em dois processos seguidos, com a mesma pasta de dados. Os dois devem imprimir `PASS`.
-
-```bash
-./run.sh --data-dir ./data-publica --input workloads/public/persistence-setup.jsonl --output setup-results.jsonl
-python scripts/check_results.py workloads/public/persistence-setup.expected.jsonl setup-results.jsonl
-
-./run.sh --data-dir ./data-publica --input workloads/public/persistence-restart.jsonl --output restart-results.jsonl
-python scripts/check_results.py workloads/public/persistence-restart.expected.jsonl restart-results.jsonl
-```
-
-## 📨 Protocolo (JSON Lines)
+## 📨 Operações
 
 A entrada e a saída usam JSON Lines: um objeto JSON por linha, em UTF-8. Cada resposta repete o `id` da operação correspondente.
+
+| Operação | Campos | Resposta |
+|---|---|---|
+| `put` | `key` (inteiro de 0 a 2^64−1), `value` (texto, até 512 MiB) | `ok` |
+| `get` | `key` | `ok` com `value`, ou `not_found` |
+| `delete` | `key` | `ok`, ou `not_found` se a chave não existia |
+| `verify` | nenhum | `ok` se o arquivo está íntegro; senão `error` com a descrição em `message` |
 
 ```jsonl
 {"id": 1, "op": "put", "key": 91, "value": "abc"}
@@ -89,39 +65,15 @@ A entrada e a saída usam JSON Lines: um objeto JSON por linha, em UTF-8. Cada r
 {"id":6,"status":"error","message":"unknown op 'fly'"}
 ```
 
-| Operação | Campos | Resposta |
-|---|---|---|
-| `put` | `key` (inteiro de 0 a 2^64−1), `value` (texto, até 512 MiB) | `ok` |
-| `get` | `key` | `ok` com `value`, ou `not_found` |
-| `delete` | `key` | `ok`, ou `not_found` se a chave não existia |
-| `verify` | nenhum | `ok` se o arquivo está íntegro; senão `error` com a descrição do problema em `message` |
+O `VERIFY` relê o `store.log` inteiro, confere os CRCs de todos os registros e compara o resultado com o índice que está na memória: as mesmas chaves, apontando para as mesmas posições. Como lê o arquivo todo, ele é pensado para ser chamado de vez em quando, e não a cada operação.
 
-Qualquer falha numa operação (JSON inválido, operação desconhecida, campo faltando, chave negativa ou fora do intervalo, valor que não é texto) gera `{"id": ..., "status": "error", "message": "..."}` e a execução **continua** na linha seguinte. Se a linha nem chega a ser um JSON válido, o `id` da resposta é `null`. Linhas em branco são ignoradas e não geram resposta.
+Qualquer falha numa operação (JSON inválido, operação desconhecida, campo faltando, chave fora do intervalo, valor que não é texto) gera `{"id": ..., "status": "error", "message": "..."}` e a execução continua na linha seguinte. Se a linha nem é um JSON válido, o `id` da resposta é `null`. Linhas em branco são ignoradas.
 
-O `VERIFY` relê o `store.log` inteiro, confere os códigos de verificação (CRC) de todos os registros e compara o resultado com o índice que está na memória: as mesmas chaves, apontando para as mesmas posições. Por ler o arquivo todo, ele é pensado para ser chamado de vez em quando, e não a cada operação.
+## 💾 Formato do arquivo
 
-## 🧱 Arquitetura
+A pasta de dados contém um único arquivo, `store.log`. Todos os inteiros são little-endian e os CRCs são CRC-32 no padrão IEEE (o mesmo do `zlib` e do formato ZIP).
 
-O código tem três arquivos:
-
-- `src/main.cpp` é a linha de comando e o protocolo: lê cada linha do workload, valida os campos, chama o engine e monta a resposta.
-- `src/engine.hpp` e `src/engine.cpp` são o engine propriamente dito: formato do arquivo, CRC-32, índice, abertura e recuperação, as operações e o `VERIFY`.
-
-**Escrita.** Um `PUT` monta um registro (cabeçalho de 21 bytes mais o valor) e o acrescenta ao fim do log, e depois atualiza o índice com a posição do novo valor. Um `DELETE` acrescenta um registro "lápide" (*tombstone*) sem valor e tira a chave do índice. Os registros passam por um buffer de 1 MiB no programa antes de irem para o sistema operacional, para não gastar uma chamada de sistema por operação.
-
-**Leitura.** Um `GET` procura a chave no índice (`std::unordered_map`, uma tabela hash com encadeamento) e, se ela existe, lê o valor com um único `pread` na posição guardada.
-
-**Durabilidade.** Uma resposta só é escrita no arquivo de saída **depois** que os registros correspondentes foram entregues ao sistema operacional. Por isso, se o processo for morto no meio (`kill -9`), toda resposta `ok` que chegou ao arquivo de saída corresponde a um dado que está no `store.log`. Além disso, o engine chama `fdatasync` (que obriga o sistema operacional a gravar fisicamente no disco) no máximo uma vez por segundo e sempre no fim da execução.
-
-**Reinicialização.** O índice vive na RAM e se perde quando o programa termina. Ao abrir a pasta de dados, o engine relê o log do começo ao fim, confere o CRC de cada registro e reconstrói o índice: para cada chave vale o último registro, e uma lápide remove a chave.
-
-**Recuperação.** Se o último registro estiver incompleto (o programa morreu no meio de uma escrita), ele é descartado e o arquivo é cortado no fim do último registro válido. Se um registro **completo** estiver com o CRC errado, isso não é rastro de crash, é dano nos dados, e o engine se recusa a abrir (código de saída 3) em vez de responder com dados possivelmente errados. Um arquivo `store.log` é usado por um processo de cada vez: um segundo processo na mesma pasta é recusado (trava `flock`).
-
-## 💾 Formato do arquivo persistente
-
-A pasta de dados contém um único arquivo, `store.log`. Todos os inteiros são gravados em little-endian e os CRCs são CRC-32 no padrão IEEE (o mesmo do `zlib` e do formato ZIP).
-
-O arquivo começa com um cabeçalho de 16 bytes, escrito uma única vez:
+O arquivo começa com um cabeçalho de 16 bytes:
 
 | Bytes | Campo | Conteúdo |
 |---|---|---|
@@ -130,7 +82,7 @@ O arquivo começa com um cabeçalho de 16 bytes, escrito uma única vez:
 | 8–11 | reservado | `0` |
 | 12–15 | CRC | CRC-32 dos bytes 0 a 11 |
 
-Depois vem uma sequência de registros, sempre acrescentados no fim:
+Depois vem a sequência de registros:
 
 | Bytes | Campo | Tamanho | Conteúdo |
 |---|---|---|---|
@@ -141,68 +93,126 @@ Depois vem uma sequência de registros, sempre acrescentados no fim:
 | 17–20 | CRC do valor | 4 | CRC-32 do valor |
 | 21… | valor | N | os bytes do texto, em UTF-8 |
 
-Há dois CRCs por registro, e não um, por um motivo prático. Quando o CRC do cabeçalho confere, o campo "tamanho" é confiável, e dá para saber se o arquivo tem bytes suficientes para o valor. Se não tem, o registro foi cortado por um crash e é recuperável. Se tem e o CRC do valor não confere, os dados foram corrompidos. Com um CRC único para o registro inteiro, os dois casos seriam indistinguíveis.
+Há dois CRCs por registro por um motivo prático. Quando o CRC do cabeçalho confere, o campo "tamanho" é confiável, e dá para saber se o arquivo tem bytes suficientes para o valor. Se não tem, o registro foi cortado por um crash e pode ser descartado. Se tem e o CRC do valor não confere, os dados foram corrompidos. Com um CRC único para o registro inteiro, os dois casos seriam indistinguíveis.
 
-## 🧪 Testes do grupo
+## 🚀 Como compilar e rodar
+
+**Pré-requisitos:** Linux (no Windows, pelo [WSL](https://learn.microsoft.com/windows/wsl/install)), `bash`, `g++` com suporte a C++17 e, para os testes, `python3`. No Ubuntu ou Debian:
 
 ```bash
-python3 tests/testes.py            # bateria completa: 29 verificações, cerca de 30 segundos
-python3 tests/testes.py --rapido   # versão curta: 25 verificações
-python3 tests/workloads_relatorio.py   # os dois workloads do relatório (público + 100 mil operações)
+sudo apt install g++ python3
 ```
 
-Os testes compilam o engine sozinhos quando necessário e comparam cada resposta com um **oráculo**, uma segunda implementação bem simples do mesmo comportamento feita com um dicionário do Python. Eles cobrem os casos de erro escritos à mão, workloads aleatórios com seis distribuições de chaves (uniforme, sequencial, reversa, Zipf, hotspot e clustered), persistência entre execuções, valores de até 2 MB, arquivo cortado no fim, lixo e bits trocados no arquivo, o `VERIFY` detectando um bit trocado com o engine aberto, `kill -9` no meio da execução, dois processos na mesma pasta e o `run.sh` com o workload público da disciplina (caminhos relativos e dois processos seguidos). Cada verificação imprime `[OK]` ou `[FALHA]`, e o script termina com código 0 só se tudo passar.
+O ponto de entrada é o `run.sh`:
 
-Para gerar outros workloads:
+```bash
+./run.sh --data-dir CAMINHO --input CAMINHO --output CAMINHO
+```
+
+Na primeira execução, e sempre que algum arquivo de `src/` mudar, o `run.sh` compila o engine sozinho em `build/engine` e depois o executa. Para compilar à mão:
+
+```bash
+g++ -std=c++17 -O2 -Wall -Wextra -o build/engine src/main.cpp src/engine.cpp
+```
+
+O valor `-` em `--input` ou `--output` significa a entrada ou a saída padrão. A pasta de dados é criada se não existir, e rodar de novo com a mesma pasta reabre os dados gravados antes. Um exemplo com o workload público incluído no repositório, em dois processos seguidos:
+
+```bash
+chmod +x run.sh   # só se o arquivo perdeu a permissão de execução
+./run.sh --data-dir dados --input tests/workload-publico/persistence-setup.jsonl --output -
+./run.sh --data-dir dados --input tests/workload-publico/persistence-restart.jsonl --output -
+```
+
+Uma operação avulsa:
+
+```bash
+echo '{"id":1,"op":"get","key":10}' | ./run.sh --data-dir dados --input - --output -
+```
+
+**Códigos de saída:** `0` execução normal, `2` uso incorreto (opção faltando ou desconhecida), `3` erro de execução (por exemplo, `store.log` corrompido ou disco cheio). Erros numa operação do workload não encerram o programa: viram uma resposta com `"status": "error"`.
+
+## 🧪 Testes
+
+```bash
+python3 tests/testes.py                # bateria completa: 29 verificações, cerca de 30 segundos
+python3 tests/testes.py --rapido       # versão curta: 25 verificações
+python3 tests/workloads_relatorio.py   # workload público + carga de 100 mil operações
+```
+
+Os testes compilam o engine quando necessário e comparam cada resposta com um **oráculo**, uma segunda implementação bem simples do mesmo comportamento feita com um dicionário do Python. Eles cobrem:
+
+- casos de erro escritos à mão e o CRC-32 do engine comparado com o `zlib.crc32`;
+- workloads aleatórios com seis distribuições de chaves (uniforme, sequencial, reversa, Zipf, hotspot e clustered) e um workload de 300 mil operações;
+- persistência entre execuções e valores de até 2 MB;
+- arquivo cortado no fim, lixo no fim e um bit trocado no meio do arquivo;
+- o `VERIFY` detectando um bit trocado com o engine aberto;
+- `kill -9` em momentos aleatórios da execução;
+- dois processos na mesma pasta;
+- o `run.sh` com o workload público, comparado byte a byte com a saída esperada.
+
+Cada verificação imprime `[OK]` ou `[FALHA]`, e o script termina com código 0 só se tudo passar. Para gerar outros workloads:
 
 ```bash
 python3 tests/gerador.py --ops 1000 --keys 100 --dist zipf --mix put=50,get=40,delete=10 --seed 1 --out w.jsonl
 ```
 
-## 🔢 Códigos de saída
+## 📊 Resultados
 
-`0` execução normal, `2` uso incorreto (opção faltando ou desconhecida), `3` erro de execução (por exemplo, `store.log` corrompido ou disco cheio). Erros numa operação do workload não encerram o programa: viram uma resposta com `"status": "error"` e o campo `message`.
+| Medição | Resultado |
+|---|---|
+| Bateria de testes (`tests/testes.py`) | 29 de 29 verificações ok |
+| Workload público (setup + restart) | 13 de 13 respostas idênticas às esperadas |
+| 100 mil operações (50% PUT, 40% GET, 10% DELETE, 10 mil chaves, Zipf) | ~0,3 s, cerca de 330 mil operações por segundo |
+| Reabrir a pasta depois dessas 100 mil operações | ~35 ms |
+| Tamanho do `store.log` × dados vivos | 14,5 MB de log para 1,3 MB de valores vivos (sem compactação) |
+| Memória do índice | ~49 MB para 1 milhão de chaves |
+| Processo limitado a ~40 MB de memória, 1 milhão de PUTs | 586 888 PUTs confirmados antes de faltar memória; ao reabrir, exatamente 586 888 chaves e `VERIFY` ok |
 
-## ⚠️ Limitações conhecidas
+Os tempos foram medidos numa máquina virtual com Xeon de 2,1 GHz e variam entre execuções. O `tests/workloads_relatorio.py` refaz as medições de carga.
 
-- **O índice inteiro fica na RAM.** Os valores ficam no disco, mas cada chave viva ocupa cerca de 70 bytes de memória. Dez milhões de chaves vivas pedem uns 700 MB.
-- **Não há compactação.** Valores sobrescritos e lápides continuam ocupando espaço no `store.log`, então o arquivo só cresce, mesmo que o número de chaves vivas não mude.
-- **A abertura relê o log inteiro.** O tempo para reabrir a pasta de dados cresce com o tamanho do arquivo, e não com o número de chaves vivas. O `VERIFY` também lê o arquivo todo e, enquanto roda, monta um segundo índice temporário na memória.
-- **O `GET` não confere o CRC do valor.** O CRC é conferido ao abrir e no `VERIFY`. Um dano no disco que aconteça com o engine já aberto só é percebido por um desses dois.
-- **Só Linux, e um processo por pasta.** O engine depende de chamadas do sistema Unix e trava o `store.log` enquanto está aberto.
-- **Valores são texto.** O protocolo é JSON, então o valor precisa ser uma string UTF-8 válida.
+## ⚠️ Limitações e próximos passos
+
+- **O índice inteiro fica na RAM.** O número de chaves é limitado pela memória. Um índice em disco, como uma árvore B+, tiraria esse limite.
+- **Não há compactação.** Valores sobrescritos e lápides continuam ocupando espaço, então o arquivo só cresce. O próximo passo seria reescrever só as versões vivas num arquivo novo (o *merge* do Bitcask).
+- **A abertura relê o log inteiro.** O tempo para reabrir cresce com o tamanho do arquivo. Um *hint file*, com o índice salvo em disco, evitaria isso.
+- **Não há consulta por faixa (SCAN).** A tabela hash não guarda as chaves em ordem; uma busca por intervalo pediria um índice ordenado.
+- **O `GET` não confere o CRC do valor.** O CRC é conferido ao abrir e no `VERIFY`, então um dano que aconteça com o engine já aberto só aparece nesses dois momentos.
+- **Valores são texto.** Como o protocolo é JSON, o valor precisa ser uma string UTF-8 válida.
 
 ## 📁 Estrutura do projeto
 
 ```
 ed2-storage-engine/
 ├── README.md
-├── run.sh              # ponto de entrada: compila (se preciso) e executa o engine
+├── LICENSE
+├── run.sh                  # ponto de entrada: compila (se preciso) e executa o engine
 ├── src/
-│   ├── main.cpp        # linha de comando e protocolo JSON Lines
-│   ├── engine.hpp      # declarações do engine
-│   ├── engine.cpp      # log em disco, CRC-32, índice hash, recuperação e VERIFY
-│   └── json.hpp        # nlohmann/json 3.11.3 (terceiros, licença MIT)
+│   ├── main.cpp            # linha de comando e protocolo JSON Lines
+│   ├── engine.hpp          # declarações do engine
+│   ├── engine.cpp          # log em disco, CRC-32, índice hash, recuperação e VERIFY
+│   └── json.hpp            # nlohmann/json 3.11.3 (terceiros, licença MIT)
 ├── tests/
-│   ├── testes.py       # bateria de testes com oráculo
-│   ├── gerador.py      # gerador de workloads
-│   ├── workloads_relatorio.py  # os dois workloads usados no relatório
-│   └── workload-publico/       # cópia do workload público (Moodle, 20/11)
-├── relatorio/          # fonte do report.pdf (report.md) e script que gera o PDF
-├── report.pdf          # relatório (2 a 4 páginas)
-├── .gitignore          # build/, pastas de dados e respostas geradas
-└── .gitattributes      # run.sh sempre com fim de linha do Linux
+│   ├── testes.py           # bateria de testes com oráculo
+│   ├── gerador.py          # gerador de workloads
+│   ├── workloads_relatorio.py  # medições de carga
+│   └── workload-publico/   # workload público da disciplina e respostas esperadas
+├── relatorio/
+│   ├── report.pdf          # relatório técnico
+│   ├── report.md           # fonte do relatório
+│   ├── estilo.css
+│   └── gerar_pdf.sh        # gera o PDF a partir do .md (pandoc + Chromium)
+├── .gitignore
+└── .gitattributes          # mantém o fim de linha do Linux nos scripts .sh
 ```
 
-## 📦 Entrega
+## 👥 Autores
 
-A entrega é um único arquivo `ED2_2026_2_grupo-BSY.zip` (o grupo não tem número, então usamos as iniciais Beatriz, Samara e Yago) com `README.md`, `run.sh`, `src/`, `tests/` e `report.pdf` na raiz, sem executáveis, pastas de dados ou arquivos gerados. Criado num Linux, o zip guarda a permissão de execução do `run.sh`:
-
-```bash
-chmod +x run.sh
-zip -r ED2_2026_2_grupo-BSY.zip README.md run.sh src tests report.pdf -x '*/__pycache__/*'
-```
+- Beatriz Fernandes Gama de Lima · [GitHub](https://github.com/USUARIO_DA_BEATRIZ)
+- Samara Sena Cocivera de Léo · [GitHub](https://github.com/samarasenx)
+- Yago Welsing Rodrigues Pereira · [GitHub](https://github.com/yagowelsing)
 
 ## 📄 License
 
 MIT License — do whatever you want, just don't blame us if you `DELETE` a key and it rises from the tombstone. (Actually, do blame us. That's not a zombie, that's a bug. Open an issue.)
+
+Veja o arquivo [LICENSE](LICENSE).

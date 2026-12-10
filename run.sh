@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # run.sh
-# Ponto de entrada da entrega, no formato do guia de submissão:
+# Ponto de entrada do projeto:
 #   ./run.sh --data-dir CAMINHO --input CAMINHO --output CAMINHO
 #
 # Na primeira vez (ou quando algum arquivo de src/ mudou), compila o engine em

@@ -538,7 +538,7 @@ def testar_trava(pasta_trabalho):
              "segundo processo na mesma pasta é recusado")
 
 
-# ============================== 8. CONTRATO DA ENTREGA (run.sh) ==============================
+# ============================== 8. CONTRATO DO run.sh ==============================
 
 def testar_contrato_run_sh(pasta_trabalho):
     print("== contrato do run.sh (workload público da disciplina)")
@@ -546,7 +546,7 @@ def testar_contrato_run_sh(pasta_trabalho):
     os.makedirs(os.path.join(diretorio_atual, "workloads"))
     shutil.copytree(PASTA_PUBLICO, os.path.join(diretorio_atual, "workloads", "public"))
 
-    # Os mesmos comandos do guia de submissão: caminhos relativos, dois processos, mesma pasta.
+    # Os mesmos comandos do workload público: caminhos relativos, dois processos, mesma pasta.
     for nome, saida in (("persistence-setup", "setup-results.jsonl"),
                         ("persistence-restart", "restart-results.jsonl")):
         execucao = subprocess.run([RUN_SH, "--data-dir", "./data-publica",
